@@ -50,6 +50,12 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+# uv sync bu grubu öntanımlı olarak kurar -> `uv run pytest` doğrudan çalışır.
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
 [project.scripts]
 yargi-mcp = "mcp_server_main:main"
 yargi-cli = "yargi_cli:main"
