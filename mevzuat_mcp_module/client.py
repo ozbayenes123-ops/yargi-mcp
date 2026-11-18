@@ -191,7 +191,9 @@ class MevzuatApiClient:
             logger.error("MevzuatApiClient: html_to_text error: %s", e)
             return ""
 
-    async def get_mevzuat_markdown(self, mevzuat_id: str, page_number: int = 1) -> MevzuatDocumentMarkdown:
+    async def get_mevzuat_markdown(
+        self, mevzuat_id: str, page_number: int = 1, madde_no: Optional[str] = None
+    ) -> MevzuatDocumentMarkdown:
         """Retrieve a legislation's full text as paginated Markdown."""
         logger.info("MevzuatApiClient: getting document content for mevzuat_id=%s, page=%s", mevzuat_id, page_number)
         html = await self.get_mevzuat_content(mevzuat_id)
@@ -229,7 +231,18 @@ class MevzuatApiClient:
 
         content_length = len(text)
         total_pages = max(1, math.ceil(content_length / self.DOCUMENT_MARKDOWN_CHUNK_SIZE))
-        current_page_clamped = max(1, min(page_number or 1, total_pages))
+        requested_page = page_number or 1
+        madde_notu = None
+        if madde_no:
+            flat, pos_map = self._flatten_with_map(text)
+            folded = self._tr_fold(flat)
+            m = re.search(rf"\bmadde\s+{re.escape(str(madde_no).strip())}\b", folded)
+            if m:
+                orig = pos_map[m.start()]
+                requested_page = orig // self.DOCUMENT_MARKDOWN_CHUNK_SIZE + 1
+            else:
+                madde_notu = f"Madde {madde_no} metinde bulunamadı; istenen sayfa döndürüldü."
+        current_page_clamped = max(1, min(requested_page, total_pages))
         start = (current_page_clamped - 1) * self.DOCUMENT_MARKDOWN_CHUNK_SIZE
         chunk = text[start : start + self.DOCUMENT_MARKDOWN_CHUNK_SIZE]
 
@@ -240,13 +253,38 @@ class MevzuatApiClient:
             current_page=current_page_clamped,
             total_pages=total_pages,
             is_paginated=(total_pages > 1),
-            error_message=None,
+            error_message=madde_notu,
+            madde_no=str(madde_no).strip() if madde_no else None,
         )
+
+    @staticmethod
+    def _tr_fold(s: str) -> str:
+        """Türkçe duyarlı katlama + boşluk tekilleştirme (yalnız arama için)."""
+        s = (s or "").replace("I", "ı").replace("İ", "i").lower()
+        return re.sub(r"\s+", " ", s).strip()
+
+    @staticmethod
+    def _flatten_with_map(text: str):
+        """Boşlukları tekilleştirir; düz konumu özgün metin konumuna eşler."""
+        flat_chars: List[str] = []
+        pos_map: List[int] = []
+        prev_space = False
+        for i, ch in enumerate(text):
+            if ch.isspace():
+                if not prev_space and flat_chars:
+                    flat_chars.append(" ")
+                    pos_map.append(i)
+                prev_space = True
+            else:
+                flat_chars.append(ch)
+                pos_map.append(i)
+                prev_space = False
+        return "".join(flat_chars), pos_map
 
     async def search_within_mevzuat(
         self, mevzuat_id: str, keywords: str, max_matches: int = 10
     ) -> MevzuatInTextMatch:
-        """Search a keyword inside a legislation's full text and return context snippets."""
+        """Madde metninde arama: boşluk/yazım normalizasyonu + madde ve sayfa konumu."""
         html = await self.get_mevzuat_content(mevzuat_id)
         if not html:
             return MevzuatInTextMatch(
@@ -257,22 +295,55 @@ class MevzuatApiClient:
             )
 
         text = await asyncio.to_thread(self._html_to_text, html)
-        normalized_text = text.lower()
-        normalized_keyword = keywords.strip().lower()
-        snippets: List[str] = []
-        matches = 0
-        window = 150
-        idx = 0
-        while matches < max_matches:
-            found = normalized_text.find(normalized_keyword, idx)
-            if found == -1:
+        flat, pos_map = self._flatten_with_map(text)
+        folded = self._tr_fold(flat)
+        kw = self._tr_fold(keywords)
+
+        # Bileşik/ayrı yazım varyantları: "ön ödeme" ↔ "önödeme"
+        variants: List[str] = []
+        for v in (kw, kw.replace(" ", "")):
+            if v and v not in variants:
+                variants.append(v)
+
+        heads = [(m.start(), m.group(1)) for m in re.finditer(r"\bmadde\s+(\d+[a-z]?)\b", folded)]
+
+        hits: List[tuple] = []
+        used_variant = None
+        for v in variants:
+            idx = 0
+            while True:
+                found = folded.find(v, idx)
+                if found == -1:
+                    break
+                hits.append((found, len(v), v))
+                idx = found + max(1, len(v))
+            if hits:
+                used_variant = v
                 break
-            matches += 1
-            start = max(0, found - window // 2)
-            end = min(len(text), found + len(keywords) + window // 2)
-            snippet = text[start:end].replace("\n", " ")
-            snippets.append(snippet)
-            idx = found + len(normalized_keyword)
+        hits.sort(key=lambda h: h[0])
+        hits = hits[:max_matches]
+
+        snippets: List[str] = []
+        eslesmeler: List[Dict[str, Any]] = []
+        for found, length, variant in hits:
+            orig_start = pos_map[found]
+            orig_end = pos_map[min(found + length - 1, len(pos_map) - 1)] + 1
+            madde_no = None
+            for hpos, hno in heads:
+                if hpos <= found:
+                    madde_no = hno
+                else:
+                    break
+            wide = re.sub(r"\s+", " ", text[max(0, orig_start - 400): orig_end + 400]).strip()
+            short = re.sub(r"\s+", " ", text[max(0, orig_start - 75): orig_end + 75]).strip()
+            snippets.append(short)
+            eslesmeler.append({
+                "madde_no": madde_no,
+                "sayfa_no": orig_start // self.DOCUMENT_MARKDOWN_CHUNK_SIZE + 1,
+                "offset": orig_start,
+                "baglam": wide,
+                "eslesen_yazim": variant,
+            })
 
         title = ""
         soup = BeautifulSoup(html, "html.parser")
@@ -280,11 +351,19 @@ class MevzuatApiClient:
         if title_tag:
             title = title_tag.get_text(strip=True)
 
+        not_parcalari = ["Boşluklar tekilleştirildi ve Türkçe katlama uygulandı."]
+        if used_variant and used_variant != kw:
+            not_parcalari.append(f"Eşleşen yazım varyantı: '{used_variant}' (girdi: '{kw}').")
+        if not hits:
+            not_parcalari.append("Eşleşme yok; bu 'hüküm yok' anlamına gelmez, farklı yazımı deneyin.")
+
         return MevzuatInTextMatch(
             mevzuat_id=mevzuat_id,
             mevzuat_adi=title,
-            match_count=matches,
+            match_count=len(hits),
             snippets=snippets,
+            eslesmeler=eslesmeler,
+            arama_notu=" ".join(not_parcalari),
         )
 
     async def close_client_session(self):

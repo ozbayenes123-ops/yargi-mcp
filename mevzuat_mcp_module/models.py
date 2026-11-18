@@ -1,6 +1,6 @@
 # mevzuat_mcp_module/models.py
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -51,6 +51,7 @@ class MevzuatDocumentMarkdown(BaseModel):
     total_pages: int = Field(1, description="Total Markdown chunk pages.")
     is_paginated: bool = Field(False, description="True when content spans multiple chunks.")
     error_message: Optional[str] = Field(None, description="Error message, if retrieval failed.")
+    madde_no: Optional[str] = Field(None, description="İstenen madde numarası (madde_no ile çağrıldıysa).")
 
 
 class MevzuatInTextMatch(BaseModel):
@@ -61,6 +62,11 @@ class MevzuatInTextMatch(BaseModel):
     source_url: Optional[str] = Field(None, description="Canonical mevzuat.gov.tr URL.")
     match_count: int = Field(0, description="Number of occurrences of the search term.")
     snippets: List[str] = Field(default_factory=list, description="Context snippets around matches.")
+    eslesmeler: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Her eşleşme için madde_no, sayfa_no, offset ve geniş bağlam.",
+    )
+    arama_notu: Optional[str] = Field(None, description="Normalizasyon/yazım varyantı notu.")
 
 
 class MevzuatMaddeTreeNode(BaseModel):

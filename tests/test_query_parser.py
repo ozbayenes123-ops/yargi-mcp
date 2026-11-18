@@ -155,7 +155,9 @@ def test_apply_and_semantics_rules():
 
 def test_looks_like_boolean_query():
     assert _looks_like_boolean_query("muvazaa AND tapu")
-    assert _looks_like_boolean_query('"muvazaa"')
+    # Tırnak tek başına boolean operatör DEĞİLDİR (denetim 2026-11-19):
+    # eskiden True dönüyordu ve AND korumasını kapatıp OR seli üretiyordu.
+    assert not _looks_like_boolean_query('"muvazaa"')
     assert _looks_like_boolean_query("+muvazaa tapu")
     assert not _looks_like_boolean_query("muvazaa tapu iptal")
 

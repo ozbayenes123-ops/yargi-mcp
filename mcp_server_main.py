@@ -271,6 +271,7 @@ from bedesten_mcp_module.citations import extract_citations
 # Semantic Search Module Imports (enabled if any embedding provider is configured)
 from semantic_search.embedder import is_semantic_search_available, is_local_embedding_configured
 SEMANTIC_SEARCH_AVAILABLE = is_semantic_search_available()
+SEMANTIC_SEARCH_UNAVAILABLE_REASON: Optional[str] = None
 
 if SEMANTIC_SEARCH_AVAILABLE:
     from semantic_search.embedder import get_embedder
@@ -279,7 +280,12 @@ if SEMANTIC_SEARCH_AVAILABLE:
     provider = "local" if is_local_embedding_configured() else "openrouter"
     logger.info(f"Semantic search enabled (provider={provider})")
 else:
-    logger.info("Semantic search disabled (no embedding provider configured)")
+    SEMANTIC_SEARCH_UNAVAILABLE_REASON = (
+        "Embedding sağlayıcısı yapılandırılmamış (OPENROUTER_API_KEY veya yerel embedding yok). "
+        "Bu yüzden ictihat_semantik_ara, search_bedesten_semantic ve ictihat_benzer_bul "
+        "araçları kayıtlı değil."
+    )
+    logger.warning("Semantic search disabled: %s", SEMANTIC_SEARCH_UNAVAILABLE_REASON)
 
 from danistay_mcp_module.client import DanistayApiClient
 from emsal_mcp_module.client import EmsalApiClient
@@ -1156,11 +1162,124 @@ async def get_rekabet_kurumu_document(
         raise 
 
 # --- MCP Tools for Bedesten (Unified Search Across All Courts) ---
+# --- Bedesten rate-limit / veri kalitesi yardımcıları (denetim 2026-11-19) ---
+# 429 gövdeleri artık "boş sonuç" gibi görünmez: decisions/total_records
+# taşımaz, status="rate_limited" ve results_valid=False içerir.
+import re
+
+_BEDESTEN_RETRY_CAP_S = float(os.getenv("BEDESTEN_RATE_RETRY_CAP_S", "12"))
+
+
+def _retry_wait_seconds(exc: Exception) -> float:
+    """Yerel bucket veya upstream Retry-After'dan bekleme süresi üret."""
+    if isinstance(exc, BedestenRateLimited):
+        raw = exc.retry_after
+    else:
+        resp = getattr(exc, "response", None)
+        raw = resp.headers.get("Retry-After", "") if resp is not None else ""
+    try:
+        wait = float(raw)
+    except (TypeError, ValueError):
+        wait = 4.0
+    return max(0.5, min(wait + 0.25, _BEDESTEN_RETRY_CAP_S))
+
+
+async def _bedesten_call_with_retry(fn, *args, **kwargs):
+    """Rate-limit'te bir kez bekle+tekrar dene; ikinci denemede de sınır varsa yükselt."""
+    try:
+        return await fn(*args, **kwargs)
+    except BedestenRateLimited as e:
+        wait = _retry_wait_seconds(e)
+        logger.info("Bedesten yerel sınır: %.1fs beklenip bir kez tekrar denenecek", wait)
+        await asyncio.sleep(wait)
+        return await fn(*args, **kwargs)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 429:
+            raise
+        wait = _retry_wait_seconds(e)
+        logger.info("Bedesten 429: %.1fs beklenip bir kez tekrar denenecek", wait)
+        await asyncio.sleep(wait)
+        return await fn(*args, **kwargs)
+
+
+def _rate_limit_body(retry_after_s: float, **extra) -> Dict[str, Any]:
+    body: Dict[str, Any] = {
+        "status": "rate_limited",
+        "results_valid": False,
+        "error": "rate_limit_exceeded",
+        "status_code": 429,
+        "retry_after_s": round(float(retry_after_s), 1),
+        "message": (
+            "Bedesten rate limit aşıldı (HTTP 429). Bu bir ARAMA SONUCU DEĞİLDİR; "
+            "'kayıt yok' anlamına gelmez. retry_after_s kadar bekleyip aynı çağrıyı tekrarlayın."
+        ),
+    }
+    body.update(extra)
+    return body
+
+
+def _tr_lower(s: Optional[str]) -> str:
+    return (s or "").replace("I", "ı").replace("İ", "i").lower()
+
+
+def _normalize_decision_row(d) -> Dict[str, Any]:
+    row = d.model_dump()
+    # kesinlesmeDurumu alanı fiilen kararın tek satırlık hükmünü taşıyor.
+    row["hukum_ozeti"] = (row.get("kesinlesmeDurumu") or "").strip() or None
+    return row
+
+
+def _dedupe_decisions(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aynı künye (esas+karar+daire) birden çok documentId ile gelebilir."""
+    out: Dict[Any, Dict[str, Any]] = {}
+    for row in rows:
+        esas = row.get("esasNo") or (
+            f"{row['esasNoYil']}/{row['esasNoSira']}"
+            if row.get("esasNoYil") and row.get("esasNoSira") else None
+        )
+        karar = row.get("kararNo") or (
+            f"{row['kararNoYil']}/{row['kararNoSira']}"
+            if row.get("kararNoYil") and row.get("kararNoSira") else None
+        )
+        row["esasNo"], row["kararNo"] = esas, karar
+        key = (
+            (esas, karar, _tr_lower(row.get("birimAdi")))
+            if (esas or karar) else ("doc", row.get("documentId"))
+        )
+        if key in out:
+            prev = out[key]
+            ids = prev.setdefault("docIds", [prev.get("documentId")])
+            if row.get("documentId") and row["documentId"] not in ids:
+                ids.append(row["documentId"])
+            if not prev.get("hukum_ozeti") and row.get("hukum_ozeti"):
+                prev["hukum_ozeti"] = row["hukum_ozeti"]
+        else:
+            row.setdefault("docIds", [row.get("documentId")])
+            out[key] = row
+    return list(out.values())
+
+
+def _relevance_score(row: Dict[str, Any], terms: List[str], phrases: List[str]) -> float:
+    """İstemci tarafı alaka skoru: yalnız elde bulunan meta/özet alanlarında sayar."""
+    hay = _tr_lower(" ".join(
+        str(row.get(k) or "")
+        for k in ("birimAdi", "hukum_ozeti", "kesinlesmeDurumu", "esasNo", "kararNo")
+    ))
+    score = sum(1.0 for t in terms if t and t in hay)
+    score += sum(3.0 for p in phrases if p and p in hay)
+    return score
+
+
 @app.tool(
     description=(
-        "Use this for Turkish court decision records from Yargıtay, Danıştay, Local Courts, Appeals Courts, and KYB via Bedesten. "
-        "Prefer narrow court_types over all courts. pageSize is intentionally fixed to 10 results per page. "
-        "Bedesten is upstream rate-limited; avoid parallel repeated calls and wait retry_after seconds after 429 responses."
+        "Use this for Turkish court decision records from Yargıtay, Danıştay, Local CIVIL Courts, "
+        "CIVIL Appeals Courts and KYB via Bedesten. COVERAGE: YERELHUKUK = yerel HUKUK mahkemeleri "
+        "(pratikte asliye ticaret), ISTINAFHUKUK = BAM HUKUK daireleri; ceza ilk derece ve ceza "
+        "istinaf kararları bu veritabanında YOKTUR — onlara KYB kararları veya Yargıtay kararlarının "
+        "'I. HUKUKÎ SÜREÇ' bölümü üzerinden ulaşılır. pageSize sabit 10. "
+        "Sıralama varsayılan olarak karar tarihine göredir (upstream); siralama='alaka' istemci "
+        "tarafı meta/özet skorlamasıdır. Rate-limit'te bir kez otomatik beklenip tekrar denenir; "
+        "hâlâ sınırdaysa gövde status='rate_limited' + results_valid=False döner (SONUÇ DEĞİLDİR)."
     ),
     annotations={
         "readOnlyHint": True,
@@ -1192,7 +1311,22 @@ For best results, use exact phrases with quotes for legal terms."""),
         • Danıştay: D1-D17 (1-17. Daire), DBGK (Büyük Gen.Kur.), IDDK (İdare Dava Daireleri Kurulu), VDDK (Vergi Dava Daireleri Kurulu), IBK (İçtihatları Birleştirme Kurulu), IIK (İdari İşler Kurulu), DBK (Başkanlar Kurulu), AYIM (Askeri Yüksek İdare Mahkemesi), AYIM1-3 (Askeri Yüksek İdare Mahkemesi 1-3. Daire)
         """),
     kararTarihiStart: str = Field("", description="Start date (ISO 8601 format)"),
-    kararTarihiEnd: str = Field("", description="End date (ISO 8601 format)")
+    kararTarihiEnd: str = Field("", description="End date (ISO 8601 format)"),
+    siralama: Literal["tarih", "alaka"] = Field(
+        "tarih",
+        description=(
+            "tarih = upstream karar tarihi (varsayılan). alaka = istemci tarafı skor: "
+            "sorgu terimleri birimAdi/hukum_ozeti alanında aranır, tam öbek eşleşmesi bonus alır. "
+            "Yargıtay kayıtlarında özet alanı boş olduğundan alaka sıralaması en çok KYB'de etkilidir."
+        ),
+    ),
+    mahkeme_adi: str = Field(
+        "",
+        description=(
+            "Mahkeme/daire adına göre alt-dizi filtresi (örn. 'Asliye Ticaret', '4. Ceza'). "
+            "Filtre dönen SAYFA üzerinde uygulanır; upstream sorgusunu daraltmaz."
+        ),
+    ),
 ) -> dict:
     """Search Turkish legal databases via unified Bedesten API."""
     
@@ -1225,71 +1359,70 @@ For best results, use exact phrases with quotes for legal terms."""),
     logger.info(f"Searching bedesten: phrase='{phrase}', court_types={court_types}, birimAdi='{birimAdi}', page={pageNumber}")
     
     try:
-        response = await bedesten_client_instance.search_documents(search_request)
+        response = await _bedesten_call_with_retry(
+            bedesten_client_instance.search_documents, search_request
+        )
 
         if response.data is None:
             return {
+                "status": "no_data",
+                "results_valid": False,
                 "decisions": [],
                 "total_records": 0,
                 "requested_page": pageNumber,
                 "page_size": pageSize,
                 "searched_courts": court_types,
-                "error": "No data returned from Bedesten API"
+                "error": "No data returned from Bedesten API",
             }
 
-        # Add null safety checks for response.data fields
-        emsal_karar_list = response.data.emsalKararList if hasattr(response.data, 'emsalKararList') and response.data.emsalKararList is not None else []
-        total_records = response.data.total if hasattr(response.data, 'total') and response.data.total is not None else 0
+        emsal_karar_list = response.data.emsalKararList or []
+        total_records = response.data.total or 0
+
+        rows = _dedupe_decisions([_normalize_decision_row(d) for d in emsal_karar_list])
+
+        if mahkeme_adi.strip():
+            needle = _tr_lower(mahkeme_adi.strip())
+            rows = [r for r in rows if needle in _tr_lower(r.get("birimAdi"))]
+
+        if siralama == "alaka":
+            quoted = [_tr_lower(p) for p in re.findall(r'"([^"]+)"', phrase)]
+            loose = [
+                _tr_lower(t.strip('+-"'))
+                for t in phrase.split()
+                if not t.startswith('"') and t.strip('+-"').upper() not in {"AND", "OR", "NOT"}
+            ]
+            rows.sort(key=lambda r: _relevance_score(r, loose, quoted), reverse=True)
 
         return {
-            "decisions": [d.model_dump() for d in emsal_karar_list],
+            "status": "ok",
+            "results_valid": True,
+            "decisions": rows,
             "total_records": total_records,
-            "requested_page": pageNumber,
-            "page_size": pageSize,
-            "searched_courts": court_types
-        }
-    except BedestenRateLimited as e:
-        retry_after = f"{e.retry_after:.1f}"
-        logger.warning(f"Bedesten local rate-limit bucket full for search; retry-after={retry_after}s")
-        return {
-            "decisions": [],
-            "total_records": 0,
+            "returned_unique": len(rows),
             "requested_page": pageNumber,
             "page_size": pageSize,
             "searched_courts": court_types,
-            "error": "rate_limit_exceeded",
-            "status_code": 429,
-            "retry_after": retry_after,
-            "message": (
-                "Bedesten istemci tarafı eşzamanlılık sınırına ulaşıldı "
-                "(yerel token-bucket dolu). Lütfen kısa bir süre bekleyip "
-                "aramayı tekrar deneyin. Yargı MCP'nin daha hızlı ve "
-                "profesyonel versiyonunu test etmek için beta sürümüne "
-                "kaydolabilirsiniz: "
-                "https://yargi.betaspacestudio.com"
+            "siralama": siralama,
+            "not": (
+                "total_records upstream toplamıdır; returned_unique bu sayfadaki tekilleştirilmiş "
+                "kayıt sayısıdır (aynı künye birden çok documentId ile gelebilir, docIds alanında "
+                "birleştirilir). YERELHUKUK/ISTINAFHUKUK yalnız HUKUK kararlarıdır; ceza ilk derece "
+                "ve ceza istinaf bu veritabanında yoktur."
             ),
         }
+    except BedestenRateLimited as e:
+        wait = _retry_wait_seconds(e)
+        logger.warning("Bedesten yerel rate-limit (search); retry-after=%.1fs", wait)
+        return _rate_limit_body(
+            wait, requested_page=pageNumber, page_size=pageSize, searched_courts=court_types
+        )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:
-            retry_after = e.response.headers.get("Retry-After", "")
-            logger.warning(f"Bedesten API rate limit (429) for search; retry-after={retry_after!r}")
-            return {
-                "decisions": [],
-                "total_records": 0,
-                "requested_page": pageNumber,
-                "page_size": pageSize,
-                "searched_courts": court_types,
-                "error": "rate_limit_exceeded",
-                "status_code": 429,
-                "retry_after": retry_after,
-                "message": (
-                    "Bedesten API rate limit aşıldı (HTTP 429 Too Many Requests). "
-                    "Lütfen kısa bir süre bekleyip aramayı tekrar deneyin. "
-                    "Yargı MCP'nin daha hızlı ve profesyonel versiyonunu test "
-                    "etmek için beta sürümüne kaydolabilirsiniz: "
-                    "https://yargi.betaspacestudio.com"
-                ),
-            }
+            wait = _retry_wait_seconds(e)
+            logger.warning("Bedesten API 429 (search); retry-after=%.1fs", wait)
+            return _rate_limit_body(
+                wait, requested_page=pageNumber, page_size=pageSize, searched_courts=court_types
+            )
         logger.exception("Error in tool 'search_bedesten_unified'")
         raise
     except Exception:
@@ -1316,43 +1449,38 @@ async def get_bedesten_document_markdown(
         raise ValueError("Document ID must be a non-empty string.")
     
     try:
-        return await bedesten_client_instance.get_document_as_markdown(documentId)
-    except BedestenRateLimited as e:
-        retry_after = f"{e.retry_after:.1f}"
-        logger.warning(f"Bedesten local rate-limit bucket full for document {documentId}; retry-after={retry_after}s")
-        message = (
-            "Bedesten istemci tarafı eşzamanlılık sınırına ulaşıldı "
-            "(yerel token-bucket dolu). Lütfen kısa bir süre bekleyip "
-            "belgeyi tekrar talep edin. Yargı MCP'nin daha hızlı ve "
-            "profesyonel versiyonunu test etmek için beta sürümüne "
-            "kaydolabilirsiniz: "
-            "https://yargi.betaspacestudio.com "
-            f"Retry-After: {retry_after}"
+        result = await _bedesten_call_with_retry(
+            bedesten_client_instance.get_document_as_markdown, documentId
         )
+        result.status = "ok"
+        result.results_valid = True
+        return result
+    except BedestenRateLimited as e:
+        wait = _retry_wait_seconds(e)
+        logger.warning("Belge %s: yerel rate-limit, retry-after=%.1fs", documentId, wait)
         return BedestenDocumentMarkdown(
             documentId=documentId,
-            markdown_content=f"ERROR (rate_limit_exceeded, HTTP 429): {message}",
+            markdown_content=None,
             source_url=f"https://mevzuat.adalet.gov.tr/ictihat/{documentId}",
             mime_type=None,
+            status="rate_limited",
+            error="rate_limit_exceeded",
+            retry_after_s=round(wait, 1),
+            results_valid=False,
         )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:
-            retry_after = e.response.headers.get("Retry-After", "")
-            logger.warning(f"Bedesten API rate limit (429) for document {documentId}; retry-after={retry_after!r}")
-            message = (
-                "Bedesten API rate limit aşıldı (HTTP 429 Too Many Requests). "
-                "Lütfen kısa bir süre bekleyip belgeyi tekrar talep edin. "
-                "Yargı MCP'nin daha hızlı ve profesyonel versiyonunu test "
-                "etmek için beta sürümüne kaydolabilirsiniz: "
-                "https://yargi.betaspacestudio.com"
-            )
-            if retry_after:
-                message += f" Retry-After: {retry_after}"
+            wait = _retry_wait_seconds(e)
+            logger.warning("Belge %s: Bedesten API 429, retry-after=%.1fs", documentId, wait)
             return BedestenDocumentMarkdown(
                 documentId=documentId,
-                markdown_content=f"ERROR (rate_limit_exceeded, HTTP 429): {message}",
+                markdown_content=None,
                 source_url=f"https://mevzuat.adalet.gov.tr/ictihat/{documentId}",
                 mime_type=None,
+                status="rate_limited",
+                error="rate_limit_exceeded",
+                retry_after_s=round(wait, 1),
+                results_valid=False,
             )
         logger.exception("Error in tool 'get_bedesten_document_markdown'")
         raise
@@ -1411,35 +1539,18 @@ async def _run_ictihat_arama(
         )
 
     try:
-        responses = await bedesten_client_instance.search_documents_multi(requests)
+        responses = await _bedesten_call_with_retry(
+            bedesten_client_instance.search_documents_multi, requests
+        )
     except BedestenRateLimited as e:
-        logger.warning("_run_ictihat_arama: Bedesten local bucket full; retry-after=%.1fs", e.retry_after)
-        return {
-            "analiz": parsed.to_dict(),
-            "decisions": [],
-            "total_records": 0,
-            "page": sayfa,
-            "page_size": page_size,
-            "error": "rate_limit_exceeded",
-            "status_code": 429,
-            "retry_after": f"{e.retry_after:.1f}",
-            "message": "Bedesten istemci tarafı eşzamanlılık sınırına ulaşıldı; kısa bir süre sonra tekrar deneyin.",
-        }
+        wait = _retry_wait_seconds(e)
+        logger.warning("_run_ictihat_arama: yerel sınır, retry-after=%.1fs", wait)
+        return _rate_limit_body(wait, analiz=parsed.to_dict(), page=sayfa, page_size=page_size)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:
-            retry_after = e.response.headers.get("Retry-After", "")
-            logger.warning("_run_ictihat_arama: Bedesten API 429; retry-after=%r", retry_after)
-            return {
-                "analiz": parsed.to_dict(),
-                "decisions": [],
-                "total_records": 0,
-                "page": sayfa,
-                "page_size": page_size,
-                "error": "rate_limit_exceeded",
-                "status_code": 429,
-                "retry_after": retry_after,
-                "message": "Bedesten API rate limit aşıldı (HTTP 429); kısa bir süre sonra tekrar deneyin.",
-            }
+            wait = _retry_wait_seconds(e)
+            logger.warning("_run_ictihat_arama: Bedesten API 429, retry-after=%.1fs", wait)
+            return _rate_limit_body(wait, analiz=parsed.to_dict(), page=sayfa, page_size=page_size)
         logger.exception("_run_ictihat_arama error")
         raise
 
@@ -1466,14 +1577,18 @@ async def _run_ictihat_arama(
                 "source_url": f"https://mevzuat.adalet.gov.tr/ictihat/{entry.documentId}",
             })
 
+    merged = _dedupe_decisions(merged)
     merged.sort(key=lambda x: str(x.get("kararTarihi") or ""), reverse=True)
 
     sources = ", ".join(parsed.court_types) or "varsayılan"
     return {
-        "ozet": f"'{phrase}' sorgusu {sources} kaynaklarında arandı; {total} kayıt bulundu, {len(merged)} karar döndürüldü.",
+        "status": "ok",
+        "results_valid": True,
+        "ozet": f"'{phrase}' sorgusu {sources} kaynaklarında arandı; {total} kayıt bulundu, {len(merged)} tekil karar döndürüldü.",
         "analiz": parsed.to_dict(),
         "decisions": merged,
         "total_records": total,
+        "returned_unique": len(merged),
         "page": sayfa,
         "page_size": page_size,
     }
@@ -1534,7 +1649,10 @@ Supported operators: "exact phrase", +required, -exclude, AND/OR/NOT."""),
 )
 async def ictihat_getir(
     documentId: str = Field(..., description="Document ID from ictihat_ara / search_bedesten_unified results (or a mevzuat.adalet.gov.tr/ictihat/... URL)."),
-    ozet_uzunlugu: int = Field(600, ge=100, le=3000, description="Length of the auto-extracted summary in characters.")
+    ozet_uzunlugu: int = Field(600, ge=100, le=3000, description="Length of the auto-extracted summary in characters."),
+    max_chars: int = Field(20000, ge=1000, le=200000, description="Bu çağrıda döndürülecek azami gövde karakteri (sayfa boyutu)."),
+    sayfa: int = Field(1, ge=1, description="Gövde sayfası (1 tabanlı). Uzun kararlarda devamı için sayfa=2,3,... kullanın."),
+    bolum: Literal["tumu", "gerekce", "hukum"] = Field("tumu", description="tumu = tüm metin; gerekce = gerekçe bölümü; hukum = karar/hüküm bölümü."),
 ) -> Dict[str, Any]:
     """Smart document retrieval with automatic metadata enrichment."""
     logger.info("ictihat_getir called with documentId=%s", documentId)
@@ -1548,29 +1666,64 @@ async def ictihat_getir(
         doc_id = doc_id.rstrip("/").split("/")[-1]
 
     try:
-        result = await bedesten_client_instance.get_document_as_markdown(doc_id)
+        result = await _bedesten_call_with_retry(
+            bedesten_client_instance.get_document_as_markdown, doc_id
+        )
     except BedestenRateLimited as e:
-        return {
-            "documentId": doc_id,
-            "error_message": f"rate_limit_exceeded (HTTP 429), retry_after={e.retry_after:.1f}s",
-        }
+        return _rate_limit_body(_retry_wait_seconds(e), documentId=doc_id)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:
-            return {
-                "documentId": doc_id,
-                "error_message": f"rate_limit_exceeded (HTTP 429), retry_after={e.response.headers.get('Retry-After', '')}",
-            }
+            return _rate_limit_body(_retry_wait_seconds(e), documentId=doc_id)
         logger.exception("ictihat_getir error")
         raise
+
+    if getattr(result, "results_valid", None) is False:
+        return _rate_limit_body(getattr(result, "retry_after_s", None) or 4.0, documentId=doc_id)
 
     content = result.markdown_content or ""
     enrichment = _extract_decision_metadata(content, ozet_uzunlugu)
 
+    def _extract_section(text: str, which: str) -> Optional[str]:
+        head = r"(?:^|\n)\s*(?:[IVX]+\.\s*)?"
+        if which == "gerekce":
+            m = re.search(head + r"GEREK[ÇC]E\b", text, re.I)
+            if not m:
+                return None
+            tail = re.search(head + r"(?:KARAR|H[ÜU]K[ÜU]M|SONU[ÇC])\b", text[m.end():], re.I)
+            end = m.end() + tail.start() if tail else len(text)
+            return text[m.start():end].strip()
+        if which == "hukum":
+            ms = list(re.finditer(head + r"(?:KARAR|H[ÜU]K[ÜU]M|SONU[ÇC])\b", text, re.I))
+            if not ms:
+                return None
+            return text[ms[-1].start():].strip()
+        return None
+
+    selected = content if bolum == "tumu" else (_extract_section(content, bolum) or content)
+    total_chars = len(selected)
+    page_chars = max(1000, int(max_chars))
+    toplam_sayfa = max(1, (total_chars + page_chars - 1) // page_chars)
+    cur = max(1, min(int(sayfa), toplam_sayfa))
+    start = (cur - 1) * page_chars
+    chunk = selected[start:start + page_chars]
+
     return {
+        "status": "ok",
+        "results_valid": True,
         "documentId": result.documentId,
         "source_url": result.source_url,
         "mime_type": result.mime_type,
-        "markdown_content": content,
+        "markdown_content": chunk,
+        "bolum": bolum,
+        "toplam_karakter": total_chars,
+        "sayfa": cur,
+        "toplam_sayfa": toplam_sayfa,
+        "max_chars": page_chars,
+        "devami": (
+            f"Gövde {total_chars} karakter; bu çağrı {cur}/{toplam_sayfa} sayfayı döndürdü. "
+            f"Devamı için sayfa={cur + 1} ile tekrar çağırın."
+            if cur < toplam_sayfa else None
+        ),
         "ozet": enrichment["ozet"],
         "esas_no": enrichment["esas_no"],
         "karar_no": enrichment["karar_no"],
@@ -2488,14 +2641,31 @@ async def get_sayistay_document_unified(
         raise
 
 # --- Application Shutdown Handling ---
+def _safe_cleanup_log(msg: str, level: str = "info") -> None:
+    """atexit aşamasında stderr kapanmış olabilir.
+
+    logging, akış kapalıyken hatayı YAKALAMAZ; handleError ile stderr'e
+    '--- Logging error ---' traceback'i basar. raiseExceptions=False bunu
+    sessizleştirir; dıştaki try/except ise doğrudan yükseltilen hatayı tutar.
+    """
+    prev = logging.raiseExceptions
+    logging.raiseExceptions = False
+    try:
+        getattr(logger, level)(msg)
+    except (ValueError, OSError):
+        pass
+    finally:
+        logging.raiseExceptions = prev
+
+
 def perform_cleanup():
-    logger.info("MCP Server performing cleanup...")
+    _safe_cleanup_log("MCP Server performing cleanup...")
     try:
         loop = asyncio.get_event_loop_policy().get_event_loop()
-        if loop.is_closed(): 
+        if loop.is_closed():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-    except RuntimeError: 
+    except RuntimeError:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
     clients_to_close = [
@@ -2524,12 +2694,12 @@ def perform_cleanup():
         tasks = []
         for client_instance in clients_to_close:
             if client_instance and hasattr(client_instance, 'close_client_session') and callable(client_instance.close_client_session):
-                logger.info(f"Scheduling close for client session: {client_instance.__class__.__name__}")
+                _safe_cleanup_log(f"Scheduling close for client session: {client_instance.__class__.__name__}")
                 tasks.append(client_instance.close_client_session())
         # Close health check client if it was created
         global _health_check_client
         if _health_check_client is not None:
-            logger.info("Closing health check HTTP client")
+            _safe_cleanup_log("Closing health check HTTP client")
             tasks.append(_health_check_client.aclose())
         if tasks:
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -2538,17 +2708,17 @@ def perform_cleanup():
                     client_name = "Unknown Client"
                     if i < len(clients_to_close) and clients_to_close[i] is not None:
                         client_name = clients_to_close[i].__class__.__name__
-                    logger.error(f"Error closing client {client_name}: {result}")
+                    _safe_cleanup_log(f"Error closing client {client_name}: {result}", level="error")
     try:
-        if loop.is_running(): 
+        if loop.is_running():
             asyncio.ensure_future(close_all_clients_async(), loop=loop)
-            logger.info("Client cleanup tasks scheduled on running event loop.")
+            _safe_cleanup_log("Client cleanup tasks scheduled on running event loop.")
         else:
             loop.run_until_complete(close_all_clients_async())
-            logger.info("Client cleanup tasks completed via run_until_complete.")
-    except Exception as e: 
-        logger.error(f"Error during atexit cleanup execution: {e}", exc_info=True)
-    logger.info("MCP Server atexit cleanup process finished.")
+            _safe_cleanup_log("Client cleanup tasks completed via run_until_complete.")
+    except Exception as e:
+        _safe_cleanup_log(f"Error during atexit cleanup execution: {e}", level="error")
+    _safe_cleanup_log("MCP Server atexit cleanup process finished.")
 
 atexit.register(perform_cleanup)
 
@@ -2578,6 +2748,16 @@ async def check_government_servers_health() -> Dict[str, Any]:
     logger.info("Health check tool called for government servers")
     
     health_results = {}
+
+    # Semantik arama kullanılabilirliği: hangi araçların neden kayıtlı olmadığını açıklar.
+    health_results["semantic_search"] = {
+        "available": bool(SEMANTIC_SEARCH_AVAILABLE),
+        "reason": SEMANTIC_SEARCH_UNAVAILABLE_REASON,
+        "tools_registered": (
+            ["ictihat_semantik_ara", "search_bedesten_semantic", "ictihat_benzer_bul"]
+            if SEMANTIC_SEARCH_AVAILABLE else []
+        ),
+    }
     
     # Check Yargıtay server
     try:
@@ -4020,7 +4200,10 @@ async def mevzuat_ara(
         return result.model_dump()
     except Exception as e:
         logger.exception("mevzuat_ara error: %s", e)
-        return {"results": [], "total_results": 0, "page": sayfa, "pageSize": sayfa_boyutu}
+        return {
+            "results": [], "total_results": 0, "page": sayfa, "pageSize": sayfa_boyutu,
+            "results_valid": False, "error_message": f"Error: {str(e)}",
+        }
 
 
 @app.tool(
@@ -4037,14 +4220,17 @@ async def mevzuat_ara(
 )
 async def get_mevzuat_document(
     mevzuat_id: str = Field(..., description="Internal document ID from mevzuat_ara results (e.g. '104695')."),
-    sayfa_no: int = Field(1, ge=1, description="Page number for paginated Markdown content (5,000 chars per page).")
+    sayfa_no: int = Field(1, ge=1, description="Page number for paginated Markdown content (5,000 chars per page)."),
+    madde_no: str = Field("", description="Madde numarası (örn. '253'). Verilirse o maddeyi içeren sayfa bulunur ve döndürülür; sayfa_no yok sayılır."),
 ) -> Dict[str, Any]:
     """Retrieve a legislation document as paginated Markdown."""
-    logger.info("get_mevzuat_document called with mevzuat_id=%s, page=%s", mevzuat_id, sayfa_no)
+    logger.info("get_mevzuat_document called with mevzuat_id=%s, page=%s, madde=%s", mevzuat_id, sayfa_no, madde_no)
     if not mevzuat_id or not mevzuat_id.strip():
         return {"mevzuat_id": mevzuat_id, "error_message": "mevzuat_id is required."}
     try:
-        result = await mevzuat_client_instance.get_mevzuat_markdown(mevzuat_id, sayfa_no)
+        result = await mevzuat_client_instance.get_mevzuat_markdown(
+            mevzuat_id, sayfa_no, madde_no=madde_no.strip() or None
+        )
         return result.model_dump()
     except Exception as e:
         logger.exception("get_mevzuat_document error: %s", e)
@@ -4054,8 +4240,10 @@ async def get_mevzuat_document(
 @app.tool(
     description=(
         "Search a keyword inside a specific legislation's full text (mevzuat icinde ara). "
-        "Takes the mevzuat_id from mevzuat_ara and returns context snippets around each "
-        "occurrence of the keyword with a total match count."
+        "Takes the mevzuat_id from mevzuat_ara. Whitespace is normalized and Turkish case is "
+        "folded; compound/spaced spelling variants are tried ('ön ödeme' ↔ 'önödeme'). "
+        "Returns short snippets plus 'eslesmeler' with madde_no, sayfa_no, offset and ±400-char "
+        "context, so the article can be opened directly with get_mevzuat_document(madde_no=...)."
     ),
     annotations={
         "readOnlyHint": True,

@@ -41,7 +41,9 @@ def _entry(doc_id, **overrides):
 
 
 def test_run_ictihat_arama_returns_compact_decisions(monkeypatch):
-    entries = [_entry("d-1"), _entry("d-2")]
+    # Farklı künyeler: tekilleştirme bunları birleştirmez.
+    entries = [_entry("d-1"), _entry("d-2", esasNo="2023/9999", kararNo="2024/999",
+                                    esasNoSira=9999, kararNoSira=999)]
     monkeypatch.setattr(m, "bedesten_client_instance", _FakeClient(entries))
     import asyncio
 

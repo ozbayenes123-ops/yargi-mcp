@@ -270,13 +270,21 @@ def _detect_case_numbers(text: str, detections: List[str]) -> tuple:
             remaining = _K_PATTERN.sub(" ", remaining, count=1)
             detections.append(f"Karar No: {karar}")
 
-    # Bare number without any label: assume it is a case number (esas).
+    # Bare numbers without any label: first = esas, second = karar.
     if not esas and not karar:
-        m = _BARE_NUMBER_PATTERN.search(remaining)
-        if m:
-            esas = m.group(1)
+        bare = _BARE_NUMBER_PATTERN.findall(remaining)
+        if bare:
+            esas = bare[0]
             remaining = _BARE_NUMBER_PATTERN.sub(" ", remaining, count=1)
             detections.append(f"Esas No (etiketli değil): {esas}")
+            if len(bare) >= 2:
+                karar = bare[1]
+                remaining = _BARE_NUMBER_PATTERN.sub(" ", remaining, count=1)
+                detections.append(f"Karar No (etiketli değil): {karar}")
+                detections.append(
+                    "İki etiketsiz numara: ilki esas, ikincisi karar sayıldı "
+                    "(E.YYYY/NNNN K.YYYY/NNNN biçimi daha güvenlidir)."
+                )
 
     return esas, karar, remaining
 
@@ -323,8 +331,11 @@ def _looks_like_boolean_query(text: str) -> bool:
         return True
     if re.search(r"(^|\s)[+-][\w\"\']", text):
         return True
-    if '"' in text:
-        return True
+    # NOT: tırnak varlığı tek başına boolean operatör değildir. Eskiden burada
+    # `if '"' in text: return True` vardı; bu, tırnaklı her sorguda AND
+    # korumasını kapatıp Bedesten'in OR-benzeri eşleşmesine yol açıyordu
+    # (90.000+ alakasız kayıt). Tırnaklı öbekler _apply_and_semantics içinde
+    # korunur, serbest terimler zorunlu (+) yapılır.
     return False
 
 
@@ -336,12 +347,22 @@ def _apply_and_semantics(phrase: str) -> str:
     Quoted phrases, boolean operators, case numbers and + / - prefixes are
     left untouched (callers must check _looks_like_boolean_query first).
     """
-    terms = [t.strip() for t in phrase.split() if t.strip()]
-    if len(terms) < 3:
+    # Tırnaklı öbekler tek token olarak korunur; AND/OR/NOT ve +/- işaretli
+    # terimler aynen bırakılır, yalnız serbest terimler zorunlu (+) yapılır.
+    parts = re.findall(r'"[^"]*"|\S+', phrase)
+    if len(parts) < 3:
         return phrase
-    if any(t.startswith(("+", "-")) for t in terms):
+    # Açık boolean operatörü varsa sorguya hiç dokunma ( çağıran taraf zaten
+    # _looks_like_boolean_query ile elemeli; bu ikinci bir güvenlik ağı).
+    if any(p.upper() in {"AND", "OR", "NOT"} for p in parts):
         return phrase
-    return " ".join(f"+{t}" for t in terms)
+    out = []
+    for p in parts:
+        if p.startswith(("+", "-", '"')) or p.upper() in {"AND", "OR", "NOT"}:
+            out.append(p)
+        else:
+            out.append("+" + p)
+    return " ".join(out)
 
 
 def parse_search_query(query: str) -> ParsedQuery:

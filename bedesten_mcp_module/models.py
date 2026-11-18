@@ -44,28 +44,28 @@ class BedestenItemType(BaseModel):
 
 class BedestenDecisionEntry(BaseModel):
     documentId: str
-    itemType: BedestenItemType
+    itemType: Optional[BedestenItemType] = None
     birimId: Optional[str] = None
-    birimAdi: Optional[str]
+    birimAdi: Optional[str] = None
     esasNoYil: Optional[int] = None
     esasNoSira: Optional[int] = None
     kararNoYil: Optional[int] = None
     kararNoSira: Optional[int] = None
     kararTuru: Optional[str] = None
-    kararTarihi: str
-    kararTarihiStr: str
+    kararTarihi: Optional[str] = None
+    kararTarihiStr: Optional[str] = None
     kesinlesmeDurumu: Optional[str] = None
     kararNo: Optional[str] = None
     esasNo: Optional[str] = None
 
 class BedestenSearchDataResponse(BaseModel):
-    emsalKararList: List[BedestenDecisionEntry]
-    total: int
-    start: int
+    emsalKararList: List[BedestenDecisionEntry] = Field(default_factory=list)
+    total: int = 0
+    start: int = 0
 
 class BedestenSearchResponse(BaseModel):
-    data: Optional[BedestenSearchDataResponse]
-    metadata: Dict[str, Any]
+    data: Optional[BedestenSearchDataResponse] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 # Document Request/Response Models
 class BedestenDocumentRequestData(BaseModel):
@@ -89,3 +89,8 @@ class BedestenDocumentMarkdown(BaseModel):
     markdown_content: Optional[str] = Field(None, description="The decision content (Karar İçeriği) converted to Markdown")
     source_url: str = Field(..., description="The source URL (Kaynak URL) of the document")
     mime_type: Optional[str] = Field(None, description="Original content type (İçerik Türü) (text/html or application/pdf)")
+    # --- Durum alanları (rate-limit / hata gövdeleri içerikle karışmasın) ---
+    status: Optional[str] = Field(None, description="'ok' veya 'rate_limited' gibi durum etiketi.")
+    error: Optional[str] = Field(None, description="Hata kodu (örn. rate_limit_exceeded).")
+    retry_after_s: Optional[float] = Field(None, description="Tekrar denemeden önce beklenecek saniye.")
+    results_valid: Optional[bool] = Field(None, description="False ise bu gövde bir SONUÇ DEĞİLDİR.")

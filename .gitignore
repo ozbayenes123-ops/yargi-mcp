@@ -17,3 +17,10 @@ __pycache__/
 
 cache/
 data/
+
+# Paket meta verileri (yeniden üretilir, izlenmemeli)
+*.egg-info/
+
+# Demo/örnek çıktıları
+demo.log
+demo.done
